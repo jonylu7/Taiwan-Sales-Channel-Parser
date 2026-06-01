@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# macOS
+.DS_Store
+
+# Raw PDFs (large files, not tracked)
+raw_data/
+
+# Editors
+.idea/
+.vscode/
