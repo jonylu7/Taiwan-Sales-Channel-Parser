@@ -32,6 +32,7 @@ SMALL_RE  = re.compile(r'^\d{3}$')              # 小類: 3 digits
 DETAIL_RE = re.compile(r'^\d{4}$')              # 細類: 4 digits
 SUB_RE    = re.compile(r'^\d{4}-\d{2}\*?$')     # 子類: XXXX-NN (optional *)
 REF_RE    = re.compile(r'^\d{4}-\d{2}\*?$|^[A-S]\*?$|^\d{2,4}\*?$')
+CJK_RE    = re.compile(r'[　-〿一-鿿＀-￯]')  # CJK ideographs + punctuation + fullwidth
 
 # Junk patterns to skip (page numbers, header text)
 JUNK_RE = re.compile(
@@ -45,10 +46,9 @@ JUNK_RE = re.compile(
 # Measured empirically across all revisions:
 #   5th/6th: sub~189-190, name~228, defn~335-336, ref~480
 #   7th/8th: sub~195-199, name~243, defn~345, ref~481
-#   9th:     same layout as 7th/8th (OCR coordinates)
 #
 #  Column     lo    hi    note
-COL_BOUNDS = {
+COL_BOUNDS_DEFAULT = {
     'major':  ( 70, 105),   # 大類 code (letter A-S)
     'medium': (103, 133),   # 中類 code (2 digits)
     'small':  (130, 163),   # 小類 code (3 digits)
@@ -59,9 +59,30 @@ COL_BOUNDS = {
     'ref':    (474, 600),   # 對照前版編號; ~480-482 across revisions
 }
 
+# 9th revision uses a cross-reference table layout shifted ~25px left relative to
+# the standard layout, and its main body (pages 20-285) uses a broken/scrambled
+# font that requires OCR. Coordinates measured from OCR output at 300-400 DPI:
+#   codes:  major~52, medium~80, small~108, detail~136, sub~164
+#   name~207  defn~291  ref~451 (main body) / 483 (readable continuation pages)
+# The ADJACENT validation tolerates the small extra right-shift on the readable
+# continuation pages (286-302), so one set of bounds covers both font regions.
+COL_BOUNDS_9TH = {
+    'major':  ( 40,  72),
+    'medium': ( 72, 100),
+    'small':  (100, 128),
+    'detail': (128, 155),
+    'sub':    (155, 200),
+    'name':   (200, 285),
+    'defn':   (285, 445),
+    'ref':    (445, 600),
+}
+
+# Active column boundaries; process_pdf() swaps this per revision.
+COL_BOUNDS = COL_BOUNDS_DEFAULT
+
 
 def classify_col(x0: float) -> str:
-    """Map an x-coordinate to a column type."""
+    """Map an x-coordinate to a column type using the active COL_BOUNDS."""
     for col, (lo, hi) in COL_BOUNDS.items():
         if lo <= x0 < hi:
             return col
@@ -123,8 +144,16 @@ def extract_words_text(pdf_path: str, page_num: int) -> List[Dict]:
 # Word extraction (OCR mode)
 # ---------------------------------------------------------------------------
 
-def extract_words_ocr(pdf_path: str, page_num: int, dpi: int = 200) -> List[Dict]:
-    """Extract words with coordinates using OCR (for CID-font PDFs)."""
+def extract_words_ocr(pdf_path: str, page_num: int, dpi: int = 300) -> List[Dict]:
+    """
+    Extract words with coordinates using OCR (for broken/CID-font PDFs).
+
+    Used for the 9th revision, whose main body (pages 20-285) embeds a font with
+    a scrambled ToUnicode map — the text layer extracts as garbage, so the page
+    image must be OCR'd instead. 300 DPI with --psm 6 (assume a uniform block of
+    text) gives high-confidence (90+) recognition of both Chinese names and the
+    numeric classification codes.
+    """
     doc = fitz.open(pdf_path)
     page = doc[page_num]
     zoom = dpi / 72.0
@@ -136,19 +165,32 @@ def extract_words_ocr(pdf_path: str, page_num: int, dpi: int = 200) -> List[Dict
     data = pytesseract.image_to_data(
         img,
         lang='chi_tra+eng',
-        config='--psm 3',
+        config='--psm 6',
         output_type=pytesseract.Output.DICT,
     )
+
+    name_lo, defn_hi = COL_BOUNDS['name'][0], COL_BOUNDS['defn'][1]
 
     words = []
     for i in range(len(data['text'])):
         text = data['text'][i].strip()
-        if not text or int(data['conf'][i]) < 20:
+        if not text or int(data['conf'][i]) < 30:
             continue
         x0  = data['left'][i] / zoom
         y0  = data['top'][i] / zoom
         x1  = (data['left'][i] + data['width'][i]) / zoom
         y1  = (data['top'][i] + data['height'][i]) / zoom
+
+        # In the name/definition columns the legitimate content is Chinese.
+        # Scrambled-font glyphs (in the repeating column-header band) are misread
+        # by OCR as runs of Latin letters/symbols — drop those so they don't leak
+        # into a category's name or definition. Keep CJK text and valid codes.
+        if name_lo <= x0 < defn_hi:
+            if not (CJK_RE.search(text)
+                    or re.match(r'^[A-S]$', text)
+                    or re.match(r'^\d{2,4}(-\d{2})?\*?$', text)):
+                continue
+
         words.append({'x0': x0, 'x1': x1, 'top': y0, 'bottom': y1, 'text': text})
     return words
 
@@ -231,7 +273,7 @@ def parse_row(row: List[Dict]) -> List[Dict]:
                 codes.append((text.rstrip('*'), level))
             else:
                 # Out-of-place: treat as name text if in name region, else ignore
-                if 226 <= w['x0'] < 334:
+                if col == 'name':
                     name_parts.append(text)
         # --- Name column ---
         elif col == 'name':
@@ -374,8 +416,9 @@ def is_data_page(words: List[Dict]) -> bool:
     (has a classification code in an appropriate left column).
     Uses adjacency check to reject foreword pages with numeric fragments.
     """
+    name_start = COL_BOUNDS['name'][0]
     for w in words:
-        if w['x0'] > 226:  # all code columns end before the name column
+        if w['x0'] >= name_start:  # all code columns end before the name column
             continue
         level = identify_code_level(w['text'].strip())
         if level is None:
@@ -394,13 +437,21 @@ def process_pdf(
     use_ocr: bool = False,
     start_page: int = 0,
     stop_page: Optional[int] = None,
+    col_bounds: Optional[Dict] = None,
 ) -> List[Dict]:
     """
     Process a single PDF and return a list of CSV-ready row dicts.
 
-    stop_page: if set, processing stops BEFORE this page index (0-based).
-               Used for revisions where the appendix starts at a known page.
+    stop_page:  if set, processing stops BEFORE this page index (0-based).
+                Used for revisions where the appendix starts at a known page.
+    col_bounds: if set, overrides the module-level COL_BOUNDS for this PDF
+                (the 9th revision uses a left-shifted layout). Restored afterwards.
     """
+    global COL_BOUNDS
+    saved_bounds = COL_BOUNDS
+    if col_bounds is not None:
+        COL_BOUNDS = col_bounds
+
     print(f"  Processing {Path(pdf_path).name} ({'OCR' if use_ocr else 'text'})…", flush=True)
 
     with pdfplumber.open(pdf_path) as pdf:
@@ -419,23 +470,47 @@ def process_pdf(
     # Pattern 3: amendment table header in 9th revision (pages 306+)
     APPENDIX_XREF_RE = re.compile(r'修訂前後對照號列|子類增刪修訂')
 
-    for page_num in range(start_page, end_page):
-        # Extract words
-        if use_ocr:
-            words = extract_words_ocr(pdf_path, page_num)
-        else:
-            words = extract_words_text(pdf_path, page_num)
+    # Name/definition x-range used to decide whether a page's text layer is readable.
+    name_lo, defn_hi = COL_BOUNDS['name'][0], COL_BOUNDS['defn'][1]
+    ocr_pages = 0
 
-        # Detect appendix pages (cross-reference appendix) via text patterns.
-        # Re-use the already-extracted words instead of reopening the PDF.
-        if not use_ocr:
-            page_text = ' '.join(w['text'] for w in words)
-            if APPENDIX_PAGE_RE.search(page_text) or APPENDIX_XREF_RE.search(page_text):
-                print(f"    … stopping at appendix page {page_num + 1}", flush=True)
-                break
+    for page_num in range(start_page, end_page):
+        # Always read the text layer first — codes are ASCII and extract reliably
+        # even on pages whose Chinese font is scrambled.
+        words = extract_words_text(pdf_path, page_num)
+
+        # Detect appendix / back-matter pages via text patterns and stop there.
+        page_text = ' '.join(w['text'] for w in words)
+        if APPENDIX_PAGE_RE.search(page_text) or APPENDIX_XREF_RE.search(page_text):
+            print(f"    … stopping at appendix page {page_num + 1}", flush=True)
+            break
 
         if not is_data_page(words):
             continue
+
+        # use_ocr=True enables per-page OCR fallback: if this data page's text layer
+        # has too few readable Chinese characters in the name/definition columns, the
+        # embedded font is broken — re-extract the page image via OCR instead.
+        if use_ocr:
+            readable_cjk = sum(
+                1 for w in words
+                if w['top'] >= 160 and name_lo <= w['x0'] < defn_hi
+                and re.search(r'[一-鿿]', w['text'])
+            )
+            if readable_cjk < 5:
+                words = extract_words_ocr(pdf_path, page_num)
+                ocr_pages += 1
+                # OCR 'top' coordinates run ~55px smaller than pdfplumber's (a
+                # mediabox/cropbox origin difference), so the major-category row on
+                # sector-start pages sits at top~128 instead of ~173. Use a lower
+                # min_y for OCR pages to capture it while still skipping the title
+                # (top~53) and the column-header band (top~98-101).
+                entries = parse_page(words, min_y=115.0)
+                for entry in entries:
+                    rows.append(context.build_row(entry, revision, year_start, year_end))
+                if page_num % 20 == 0:
+                    print(f"    … page {page_num + 1}/{total_pages}, {len(rows)} entries so far", flush=True)
+                continue
 
         entries = parse_page(words)
         for entry in entries:
@@ -444,6 +519,9 @@ def process_pdf(
 
         if page_num % 20 == 0:
             print(f"    … page {page_num + 1}/{total_pages}, {len(rows)} entries so far", flush=True)
+
+    if ocr_pages:
+        print(f"    … {ocr_pages} scrambled-font pages re-extracted via OCR", flush=True)
 
     # Remove entries that appeared before any 大類 was seen (foreword / table pages).
     # Some revisions omit intermediate levels (e.g. 6th revision sector G has no
@@ -458,6 +536,8 @@ def process_pdf(
         print(f"    … removed {before - len(rows)} entries with no 大類碼 (foreword)", flush=True)
 
     print(f"    → {len(rows)} entries extracted from {Path(pdf_path).name}", flush=True)
+
+    COL_BOUNDS = saved_bounds
     return rows
 
 
@@ -510,10 +590,12 @@ REVISIONS = [
         'year_end':   116,
         'output':     'industry_classification_ROC112-116.csv',
         'pdfs':       [str(BASE / '中華民國稅務行業標準分類-第9次修訂-112-116.pdf')],
-        'use_ocr':    False,
-        'start_page': 19,   # Pages 1-19 are front matter / TOC; data starts page 20 (index 19)
-        'stop_page':  302,  # Pages 303+ are back matter and amendment tables (306-319)
-                            # Pages 286-302 contain sector R/S data in cross-ref format
+        'use_ocr':    True,   # Main body (pages 20-285) has a broken/scrambled font;
+                              # the text layer is unusable, so OCR the page images.
+        'start_page': 19,     # Pages 1-19 are front matter / TOC; data starts page 20 (index 19)
+        'stop_page':  302,    # Pages 303+ are back matter and amendment tables (306-319).
+                              # Pages 286-302 are the readable-font continuation (rest of R + S).
+        'col_bounds': COL_BOUNDS_9TH,
     },
 ]
 
@@ -551,6 +633,7 @@ def main():
                 use_ocr=rev['use_ocr'],
                 start_page=rev['start_page'],
                 stop_page=rev.get('stop_page'),
+                col_bounds=rev.get('col_bounds'),
             )
             all_rows.extend(rows)
 
